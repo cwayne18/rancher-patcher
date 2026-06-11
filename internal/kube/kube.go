@@ -64,27 +64,68 @@ func ServerVersion() (string, error) {
 	return v, nil
 }
 
-// RunningImage returns the container image currently running for the workload.
-func RunningImage(namespace, deployment, container string) (string, error) {
-	jsonpath := fmt.Sprintf(`jsonpath={.spec.template.spec.containers[?(@.name=="%s")].image}`, container)
-	out, err := run("get", "deployment", deployment, "-n", namespace, "-o", jsonpath)
-	if err != nil {
-		return "", err
-	}
-	image := strings.TrimSpace(out)
-	if image == "" {
-		return "", fmt.Errorf("could not find image for container %q in deployment %s/%s", container, namespace, deployment)
-	}
-	return image, nil
+// Container is a workload container's name and image.
+type Container struct {
+	Name  string
+	Image string
 }
 
-// SetImage updates the workload container image in place and records the change.
+// DeploymentContainers returns the containers (and init containers) of a
+// deployment's pod template.
+func DeploymentContainers(namespace, deployment string) ([]Container, error) {
+	out, err := run("get", "deployment", deployment, "-n", namespace, "-o", "json")
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Containers     []Container `json:"containers"`
+					InitContainers []Container `json:"initContainers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		return nil, err
+	}
+	all := append([]Container{}, payload.Spec.Template.Spec.Containers...)
+	all = append(all, payload.Spec.Template.Spec.InitContainers...)
+	if len(all) == 0 {
+		return nil, fmt.Errorf("deployment %s/%s has no containers", namespace, deployment)
+	}
+	return all, nil
+}
+
+// FindContainerByRepo returns the container whose image repository path matches
+// repoPath (e.g. "rancher/fleet"), ignoring registry host and tag. This keeps
+// the tool robust to container-name differences across Rancher versions.
+func FindContainerByRepo(namespace, deployment, repoPath string) (Container, error) {
+	containers, err := DeploymentContainers(namespace, deployment)
+	if err != nil {
+		return Container{}, err
+	}
+	for _, c := range containers {
+		repo, _ := SplitImage(c.Image)
+		if RepositoryPath(repo) == repoPath {
+			return c, nil
+		}
+	}
+	names := make([]string, 0, len(containers))
+	for _, c := range containers {
+		names = append(names, fmt.Sprintf("%s=%s", c.Name, c.Image))
+	}
+	return Container{}, fmt.Errorf("no container in %s/%s uses repository %q (found: %s)",
+		namespace, deployment, repoPath, strings.Join(names, ", "))
+}
+
+// SetImage updates the workload container image in place.
 func SetImage(namespace, deployment, container, image string) error {
 	_, err := run("set", "image",
 		fmt.Sprintf("deployment/%s", deployment),
 		fmt.Sprintf("%s=%s", container, image),
 		"-n", namespace,
-		"--record",
 	)
 	return err
 }

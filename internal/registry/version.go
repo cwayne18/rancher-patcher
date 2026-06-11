@@ -103,6 +103,13 @@ func SameBase(a, b ParsedTag) bool {
 	return a.Major == b.Major && a.Minor == b.Minor && a.Patch == b.Patch
 }
 
+// SameMinor reports whether two parsed tags share the same major.minor line.
+// Patch-level bumps are allowed within a minor line; crossing minor or major
+// versions is treated as a full release upgrade, not a patch.
+func SameMinor(a, b ParsedTag) bool {
+	return a.Major == b.Major && a.Minor == b.Minor
+}
+
 // IsPatchCandidate reports whether a tag is a usable patch target: a full
 // release or a between-release CVE rebuild (hotfix/security), excluding arch
 // variants and pre-releases.

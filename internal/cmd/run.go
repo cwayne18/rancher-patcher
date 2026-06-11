@@ -25,26 +25,35 @@ const maxTagsFetch = 6000
 
 // runningRelease describes the component image currently deployed in-cluster.
 type runningRelease struct {
-	Image string // full reference
-	Tag   string // e.g. v0.13.4-hotfix-05d1.7
-	Base  string // e.g. v0.13.4
+	Image     string             // full reference
+	Container string             // container name carrying this image
+	Tag       string             // e.g. v0.13.4-hotfix-05d1.7
+	Base      string             // GA base, e.g. v0.13.4
+	Parsed    registry.ParsedTag // parsed running tag
 }
 
-// resolveRunning detects the running image for a component via kubectl.
+// resolveRunning detects the running image for a component via kubectl. The
+// container is matched by Prime repository so it is robust to container naming.
 func resolveRunning(c components.Component) (runningRelease, error) {
 	if !kube.Available() {
 		return runningRelease{}, kube.ErrUnavailable
 	}
-	image, err := kube.RunningImage(c.Workload.Namespace, c.Workload.Name, c.Workload.Container)
+	container, err := kube.FindContainerByRepo(c.Workload.Namespace, c.Workload.Name, c.Repository)
 	if err != nil {
 		return runningRelease{}, err
 	}
-	_, tag := kube.SplitImage(image)
-	base, ok := registry.NormalizeBaseTag(tag)
+	_, tag := kube.SplitImage(container.Image)
+	parsed, ok := registry.ParseTag(tag)
 	if !ok {
 		return runningRelease{}, fmt.Errorf("running image tag %q is not a recognised Rancher version", tag)
 	}
-	return runningRelease{Image: image, Tag: tag, Base: base}, nil
+	return runningRelease{
+		Image:     container.Image,
+		Container: container.Name,
+		Tag:       tag,
+		Base:      parsed.Base,
+		Parsed:    parsed,
+	}, nil
 }
 
 // pullReference builds a Prime registry pull reference for a repo+tag.
@@ -98,50 +107,56 @@ func runImageList(c components.Component) error {
 	}
 	fmt.Println()
 
-	// Determine which base we expand patch rebuilds for.
-	expandBase := ""
+	// Determine which minor line we expand patch candidates for.
+	var expandParsed registry.ParsedTag
+	haveExpand := false
 	if clusterKnown {
-		expandBase = running.Base
+		expandParsed = running.Parsed
+		haveExpand = true
 	} else if len(releases) > 0 {
-		expandBase = releases[0].Base
+		expandParsed = releases[0]
+		haveExpand = true
 	}
-	if expandBase == "" {
+	if !haveExpand {
 		return nil
 	}
 
-	family := familyFor(parsed, expandBase)
-	if len(family) == 0 {
-		fmt.Printf("No patch rebuilds published for %s yet.\n", expandBase)
+	minorLabel := fmt.Sprintf("v%d.%d", expandParsed.Major, expandParsed.Minor)
+	line := lineFor(parsed, expandParsed.Major, expandParsed.Minor)
+	if len(line) == 0 {
+		fmt.Printf("No patch candidates published for the %s line yet.\n", minorLabel)
 		return nil
 	}
 
+	// Anchor the 45-day window on the running release's GA build date.
 	var window *patchWindow
 	if clusterKnown {
-		zeroDay, err := client.ResolveCreated(c.Repository, expandBase)
+		zeroDay, err := client.ResolveCreated(c.Repository, running.Base)
 		if err == nil {
 			w := newPatchWindow(zeroDay)
 			window = &w
 		} else {
-			fmt.Printf("(could not resolve build date of %s to evaluate the patch window: %v)\n", expandBase, err)
+			fmt.Printf("(could not resolve build date of %s to evaluate the patch window: %v)\n", running.Base, err)
 		}
 	}
 
-	fmt.Printf("Patch rebuilds for %s (from the Prime registry):\n", expandBase)
+	fmt.Printf("Patch candidates on the %s line (patch bumps + hotfix/security rebuilds, Prime registry):\n", minorLabel)
 	fmt.Printf("  %-34s %-9s %-12s %s\n", "TAG", "KIND", "BUILT", "STATUS")
-	for _, p := range family {
+	for _, p := range line {
 		built := ""
 		status := "available"
 		created, err := client.ResolveCreated(c.Repository, p.Raw)
 		if err == nil {
 			built = created.Format("2006-01-02")
-			if window != nil {
-				if window.includes(created) {
-					status = "eligible (within 45d window)"
-				} else {
-					status = "blocked (outside 45d window; upgrade Rancher)"
-				}
-			} else {
+			switch {
+			case window == nil:
 				status = "window needs cluster access"
+			case clusterKnown && p.Patch < running.Parsed.Patch:
+				status = "older patch (skip)"
+			case window.includes(created):
+				status = "eligible (within 45d window)"
+			default:
+				status = "blocked (outside 45d window; upgrade Rancher)"
 			}
 		} else {
 			built = "?"
@@ -151,6 +166,10 @@ func runImageList(c components.Component) error {
 			inUse = "  <-- in use"
 		}
 		fmt.Printf("  %-34s %-9s %-12s %s%s\n", p.Raw, kindLabel(p.Kind), built, status, inUse)
+	}
+
+	if newer := newerMinorThan(parsed, expandParsed); newer != "" {
+		fmt.Printf("\nNote: a newer minor release (%s) exists. Moving to it is a full Rancher upgrade, not a patch.\n", newer)
 	}
 	return nil
 }
@@ -185,15 +204,26 @@ func runImagePatch(c components.Component, opts patchOptions) error {
 		return cli.Exit(fmt.Sprintf("failed to resolve build date of running image %s: %v", running.Tag, err), 1)
 	}
 
-	// Candidate rebuilds: same GA base, newer than the running image.
-	family := familyFor(parsed, running.Base)
+	// Candidate images live on the SAME major.minor line as the running image.
+	// We allow the patch level to increase (e.g. v0.13.4 -> v0.13.5) and accept
+	// hotfix/security rebuilds, but never cross to a different minor or major --
+	// that is a full Rancher upgrade, not a patch.
 	type candidate struct {
 		tag     registry.ParsedTag
 		created time.Time
 	}
 	var eligible []candidate
 	var blockedOutsideWindow []string
-	for _, p := range family {
+	for _, p := range parsed {
+		if !p.IsPatchCandidate() {
+			continue
+		}
+		if !registry.SameMinor(p, running.Parsed) {
+			continue // different minor/major -> full upgrade
+		}
+		if p.Patch < running.Parsed.Patch {
+			continue // never move backwards on the patch line
+		}
 		if p.Raw == running.Tag {
 			continue
 		}
@@ -211,29 +241,42 @@ func runImagePatch(c components.Component, opts patchOptions) error {
 		eligible = append(eligible, candidate{tag: p, created: created})
 	}
 
-	// Inform about newer GA releases that require a full Rancher upgrade.
-	if newer := newerReleaseThan(parsed, running.Base); newer != "" {
-		fmt.Printf("Note: a newer Rancher release (%s) is available; moving to it is a full upgrade, not a patch.\n\n", newer)
+	minorLabel := fmt.Sprintf("v%d.%d", running.Parsed.Major, running.Parsed.Minor)
+
+	// Inform about newer minor releases that require a full Rancher upgrade.
+	if newer := newerMinorThan(parsed, running.Parsed); newer != "" {
+		fmt.Printf("Note: a newer Rancher minor release (%s) is available; moving to it is a full upgrade, not a patch.\n\n", newer)
 	}
 
 	if len(eligible) == 0 {
 		if len(blockedOutsideWindow) > 0 {
 			return cli.Exit(fmt.Sprintf(
-				"no eligible patch: %d newer rebuild(s) exist for %s but are outside the %d-day window (%s). Upgrade Rancher to the next release.",
-				len(blockedOutsideWindow), running.Base, patchWindowDays, strings.Join(blockedOutsideWindow, ", ")), 1)
+				"no eligible patch: %d newer image(s) exist on the %s line but are outside the %d-day window (%s). Upgrade Rancher to the next release.",
+				len(blockedOutsideWindow), minorLabel, patchWindowDays, strings.Join(blockedOutsideWindow, ", ")), 1)
 		}
-		fmt.Printf("%s is already running the newest eligible image for release %s. Nothing to patch.\n", c.Name, running.Base)
+		fmt.Printf("%s is already running the newest eligible image on the %s line. Nothing to patch.\n", c.Name, minorLabel)
 		return nil
 	}
 
-	// Newest eligible rebuild wins.
-	sort.Slice(eligible, func(i, j int) bool { return eligible[i].created.After(eligible[j].created) })
+	// Prefer the highest patch version, then the freshest build of it.
+	sort.Slice(eligible, func(i, j int) bool {
+		if cmp := compareSemver(eligible[i].tag, eligible[j].tag); cmp != 0 {
+			return cmp > 0
+		}
+		return eligible[i].created.After(eligible[j].created)
+	})
 	target := eligible[0]
 	targetRef := pullReference(client, c.Repository, target.tag.Raw)
+
+	bump := "rebuild"
+	if target.tag.Patch > running.Parsed.Patch {
+		bump = fmt.Sprintf("patch bump %s -> %s", running.Base, target.tag.Base)
+	}
 
 	fmt.Printf("Component:        %s\n", c.Name)
 	fmt.Printf("Running image:    %s\n", running.Image)
 	fmt.Printf("Target image:     %s\n", targetRef)
+	fmt.Printf("Change:           %s (within %s line)\n", bump, minorLabel)
 	fmt.Printf("Target built:     %s\n", target.created.Format("2006-01-02"))
 	fmt.Printf("Window deadline:  %s (zero-day %s + %dd)\n", window.Deadline.Format("2006-01-02"), window.ZeroDay.Format("2006-01-02"), patchWindowDays)
 	fmt.Println()
@@ -246,7 +289,7 @@ func runImagePatch(c components.Component, opts patchOptions) error {
 	}
 
 	patchCmd := fmt.Sprintf("kubectl set image deployment/%s %s=%s -n %s",
-		c.Workload.Name, c.Workload.Container, targetRef, c.Workload.Namespace)
+		c.Workload.Name, running.Container, targetRef, c.Workload.Namespace)
 
 	if opts.DryRun {
 		fmt.Println("--dry-run: would apply the following change:")
@@ -258,7 +301,7 @@ func runImagePatch(c components.Component, opts patchOptions) error {
 		return cli.Exit("aborted", 1)
 	}
 
-	if err := kube.SetImage(c.Workload.Namespace, c.Workload.Name, c.Workload.Container, targetRef); err != nil {
+	if err := kube.SetImage(c.Workload.Namespace, c.Workload.Name, running.Container, targetRef); err != nil {
 		return cli.Exit(fmt.Sprintf("failed to apply patch: %v", err), 1)
 	}
 	fmt.Printf("Patched %s to %s\n", c.Name, targetRef)
@@ -285,7 +328,7 @@ func runReconcile(c components.Component, opts patchOptions) error {
 
 	targetRef := pullReference(client, c.Repository, running.Base)
 	patchCmd := fmt.Sprintf("kubectl set image deployment/%s %s=%s -n %s",
-		c.Workload.Name, c.Workload.Container, targetRef, c.Workload.Namespace)
+		c.Workload.Name, running.Container, targetRef, c.Workload.Namespace)
 
 	fmt.Printf("Reverting %s from %s back to GA release %s\n", c.Name, running.Tag, running.Base)
 	if opts.DryRun {
@@ -296,7 +339,7 @@ func runReconcile(c components.Component, opts patchOptions) error {
 	if !confirm(fmt.Sprintf("Revert %s/%s to %s?", c.Workload.Namespace, c.Workload.Name, running.Base), opts.AutoApprove) {
 		return cli.Exit("aborted", 1)
 	}
-	if err := kube.SetImage(c.Workload.Namespace, c.Workload.Name, c.Workload.Container, targetRef); err != nil {
+	if err := kube.SetImage(c.Workload.Namespace, c.Workload.Name, running.Container, targetRef); err != nil {
 		return cli.Exit(fmt.Sprintf("failed to reconcile: %v", err), 1)
 	}
 	fmt.Printf("Reconciled %s to %s\n", c.Name, targetRef)
@@ -338,10 +381,12 @@ func filterReleases(parsed []registry.ParsedTag) []registry.ParsedTag {
 	return out
 }
 
-func familyFor(parsed []registry.ParsedTag, base string) []registry.ParsedTag {
+// lineFor returns the patch candidates (releases + hotfix/security rebuilds) on
+// a given major.minor line, sorted by semver then tag.
+func lineFor(parsed []registry.ParsedTag, major, minor int) []registry.ParsedTag {
 	out := make([]registry.ParsedTag, 0)
 	for _, p := range parsed {
-		if p.Base != base {
+		if p.Major != major || p.Minor != minor {
 			continue
 		}
 		if !p.IsPatchCandidate() {
@@ -349,7 +394,12 @@ func familyFor(parsed []registry.ParsedTag, base string) []registry.ParsedTag {
 		}
 		out = append(out, p)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Raw < out[j].Raw })
+	sort.Slice(out, func(i, j int) bool {
+		if cmp := compareSemver(out[i], out[j]); cmp != 0 {
+			return cmp < 0
+		}
+		return out[i].Raw < out[j].Raw
+	})
 	return out
 }
 
@@ -370,16 +420,17 @@ func compareSemver(a, b registry.ParsedTag) int {
 	}
 }
 
-// newerReleaseThan returns the highest GA release strictly newer than base, or "".
-func newerReleaseThan(parsed []registry.ParsedTag, base string) string {
-	current, ok := registry.ParseTag(base)
-	if !ok {
-		return ""
-	}
+// newerMinorThan returns the highest GA release on a strictly newer minor/major
+// line than current, or "". Same-minor patch bumps are NOT reported here -- they
+// are handled as patches, not upgrades.
+func newerMinorThan(parsed []registry.ParsedTag, current registry.ParsedTag) string {
 	best := ""
 	var bestParsed registry.ParsedTag
 	for _, p := range parsed {
 		if p.Kind != registry.KindRelease {
+			continue
+		}
+		if registry.SameMinor(p, current) {
 			continue
 		}
 		if compareSemver(p, current) <= 0 {

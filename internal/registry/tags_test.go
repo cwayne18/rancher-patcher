@@ -70,6 +70,39 @@ func TestSameBase(t *testing.T) {
 	}
 }
 
+func TestSameMinor(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"v0.13.4", "v0.13.4-hotfix-05d1.7", true}, // rebuild of same patch
+		{"v0.13.4", "v0.13.6", true},               // patch bump within minor
+		{"v2.9.7", "v2.9.10-security1", true},      // patch bump + security
+		{"v0.13.4", "v0.14.0", false},              // minor bump -> upgrade
+		{"v2.9.7", "v2.10.1", false},               // minor bump -> upgrade
+		{"v1.0.0", "v2.0.0", false},                // major bump -> upgrade
+	}
+	for _, tc := range cases {
+		a, _ := ParseTag(tc.a)
+		b, _ := ParseTag(tc.b)
+		if got := SameMinor(a, b); got != tc.want {
+			t.Errorf("SameMinor(%q, %q) = %v want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestSameMinorVsSameBase(t *testing.T) {
+	// A patch bump shares a minor line but NOT a base.
+	a, _ := ParseTag("v0.13.4")
+	b, _ := ParseTag("v0.13.6")
+	if SameBase(a, b) {
+		t.Error("v0.13.4 and v0.13.6 must not share a base")
+	}
+	if !SameMinor(a, b) {
+		t.Error("v0.13.4 and v0.13.6 must share a minor line")
+	}
+}
+
 func TestResolveRegistryRefusesDockerHub(t *testing.T) {
 	for _, host := range []string{"docker.io", "registry-1.docker.io", "https://index.docker.io"} {
 		t.Setenv(RegistryEnv, host)

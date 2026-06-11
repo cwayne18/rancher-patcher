@@ -31,6 +31,35 @@ func TestRancherIsExperimental(t *testing.T) {
 	}
 }
 
+func TestRancherAgentIsExperimental(t *testing.T) {
+	c, err := Resolve("rancher-agent")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !c.Experimental {
+		t.Fatal("expected rancher-agent component to be experimental")
+	}
+}
+
+func TestOperatorsArePreWired(t *testing.T) {
+	for _, name := range []string{
+		"backup-restore-operator", "rancher-webhook", "cis-operator",
+		"aks-operator", "eks-operator", "gke-operator",
+		"system-upgrade-controller", "neuvector-controller",
+	} {
+		c, err := Resolve(name)
+		if err != nil {
+			t.Fatalf("expected %q to be supported: %v", name, err)
+		}
+		if c.Repository == "" || c.Workload.Namespace == "" || c.Workload.Name == "" {
+			t.Errorf("component %q is missing repository/workload coordinates", name)
+		}
+		if c.Experimental {
+			t.Errorf("operator %q should not be experimental", name)
+		}
+	}
+}
+
 func TestSupportedSorted(t *testing.T) {
 	got := Supported()
 	if len(got) == 0 {
