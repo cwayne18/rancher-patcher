@@ -1,0 +1,4 @@
+/rancher-patcher
+*.test
+*.out
+dist/
